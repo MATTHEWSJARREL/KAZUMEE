@@ -1,0 +1,36 @@
+# Keep the backend image small: only Python backend code is needed.
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+
+# Frontend lives on Vercel (551 MB with node_modules — never ship it in the API image)
+frontend
+node_modules
+package-lock.json
+
+# Agent build artifacts (built on Windows, distributed separately)
+build
+dist
+KazumeeAgent.zip
+KazumeeAgent.spec
+build_output.txt
+
+# Local data / secrets
+.env
+.env.*
+*.log
+backend/data/clips
+data/clips
+
+# Docs and scratch
+*.md
+docs
+restored_page.jsx
+Invoke-WebRequest
+cd
+git
+main

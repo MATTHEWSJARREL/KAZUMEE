@@ -163,7 +163,7 @@ def update_moment_settings(request: Request, body: dict):
             settings.sensitivity = max(0.0, min(1.0, float(body["sensitivity"])))
             # Apply to detector
             detector = get_detector()
-            detector.set_sensitivity(settings.sensitivity)
+            detector.set_sensitivity(settings.sensitivity, streamer_id=streamer.id)
 
         if "min_quality_score" in body:
             settings.min_quality_score = max(0.0, min(1.0, float(body["min_quality_score"])))

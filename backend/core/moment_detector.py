@@ -271,7 +271,7 @@ class MomentDetector:
                 streamer_id=streamer_id,
             )
 
-            logger.info(f"[MOMENT] DETECTED: score={combined_score}/100 | {context}")
+            logger.info(f"[MOMENT] DETECTED streamer={streamer_id} score={combined_score}/100 | {context}")
 
             for callback in self._callbacks:
                 try:
@@ -313,7 +313,7 @@ class MomentDetector:
             "keyword_count": keyword_count,
             "duplicate_ratio": duplicate_ratio,
             "message_history_size": len(self.message_history),
-            "time_since_last_moment": time.time() - self.last_moment_time,
+            "time_since_last_moment": (time.time() - self.last_moment_time) if self.last_moment_time else None,
             "baseline_frozen": self._is_baseline_frozen(),
             "sensitivity": self.sensitivity,
             "hype_threshold": self.hype_threshold,
@@ -340,13 +340,99 @@ class MomentDetector:
         logger.info("Moment detector reset (Approach 2: Adaptive Z-Score)")
 
 
-_detector: Optional[MomentDetector] = None
+class MomentDetectorRegistry:
+    """
+    Per-streamer moment detection.
+
+    Each streamer gets an isolated MomentDetector (own chat/audio baselines,
+    own 30s debounce, own message history, own sensitivity). Previously one
+    global instance served every streamer, so two concurrent streams shared
+    baselines and cooldowns and a moment could be attributed to the wrong
+    streamer.
+
+    Exposes the same surface the rest of the backend already uses, so callers
+    only need to pass streamer_id where they already have it.
+    """
+
+    def __init__(self, window_size: float = 2.0, default_sensitivity: float = 0.7):
+        self.window_size = window_size
+        self.default_sensitivity = default_sensitivity
+        self._detectors: dict[int, MomentDetector] = {}
+        self._callbacks: List[Callable[[DetectedMoment], None]] = []
+
+    # -- lifecycle -----------------------------------------------------------
+    def _initial_sensitivity(self, streamer_id: int) -> float:
+        try:
+            from backend.core.settings_manager import get_settings_manager
+            settings = get_settings_manager().get_settings(streamer_id)
+            value = getattr(settings, "sensitivity", None)
+            if value is not None:
+                return max(0.0, min(1.0, float(value)))
+        except Exception as e:
+            logger.debug(f"[DETECTOR] no saved sensitivity for streamer {streamer_id}: {e}")
+        return self.default_sensitivity
+
+    def for_streamer(self, streamer_id: int) -> MomentDetector:
+        sid = int(streamer_id)
+        det = self._detectors.get(sid)
+        if det is None:
+            det = MomentDetector(window_size=self.window_size, sensitivity=self.default_sensitivity)
+            det._callbacks = self._callbacks  # shared list: callbacks registered later still fire
+            det.set_sensitivity(self._initial_sensitivity(sid))
+            self._detectors[sid] = det
+            logger.info(f"[DETECTOR] created isolated detector for streamer {sid}")
+        return det
+
+    # -- API used across the backend ----------------------------------------
+    def on_moment_detected(self, callback: Callable[[DetectedMoment], None]):
+        self._callbacks.append(callback)
+
+    def add_chat_message(self, streamer_id: int, source: str = "twitch", message: str = ""):
+        self.for_streamer(streamer_id).add_chat_message(streamer_id, source=source, message=message)
+
+    def add_audio_peak(self, streamer_id: int, peak_value: float, source: str = "obs"):
+        self.for_streamer(streamer_id).add_audio_peak(streamer_id, peak_value=peak_value, source=source)
+
+    def set_sensitivity(self, sensitivity: float, streamer_id: Optional[int] = None):
+        if streamer_id is None:
+            # Only changes the default for streamers created from now on.
+            self.default_sensitivity = max(0.0, min(1.0, float(sensitivity)))
+            return
+        self.for_streamer(streamer_id).set_sensitivity(sensitivity)
+
+    @property
+    def sensitivity(self) -> float:
+        return self.default_sensitivity
+
+    def get_status(self, streamer_id: Optional[int] = None) -> dict:
+        if streamer_id is not None:
+            return self.for_streamer(streamer_id).get_status()
+        return {
+            "active_streamers": sorted(self._detectors.keys()),
+            "default_sensitivity": self.default_sensitivity,
+        }
+
+    def reset(self, streamer_id: Optional[int] = None):
+        if streamer_id is None:
+            self._detectors.clear()
+            logger.info("[DETECTOR] all per-streamer detectors reset")
+            return
+        det = self._detectors.get(int(streamer_id))
+        if det:
+            det.reset()
+
+    def forget(self, streamer_id: int):
+        """Drop a streamer's detector (e.g. stream ended)."""
+        self._detectors.pop(int(streamer_id), None)
 
 
-def get_detector() -> MomentDetector:
-    """Get or create the global moment detector"""
+_detector: Optional[MomentDetectorRegistry] = None
+
+
+def get_detector() -> MomentDetectorRegistry:
+    """Get the process-wide per-streamer detector registry."""
     global _detector
     if _detector is None:
-        _detector = MomentDetector(window_size=2.0, sensitivity=0.7)
-        logger.info("Moment detector initialized (sensitivity=0.7)")
+        _detector = MomentDetectorRegistry(window_size=2.0, default_sensitivity=0.7)
+        logger.info("Moment detector registry initialized (per-streamer, default sensitivity=0.7)")
     return _detector

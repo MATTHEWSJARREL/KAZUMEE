@@ -8,6 +8,14 @@ import { useAgentStatus } from '@/hooks/useAgentStatus';
 import { apiFetch, getAuthToken } from '@/lib/apiClient';
 import styles from './dashboard.module.css';
 
+function humanizeSeconds(totalSeconds) {
+  const secs = Math.max(0, Math.floor(totalSeconds || 0));
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
+  return `${Math.floor(secs / 86400)}d`;
+}
+
 export default function Dashboard() {
   const navigate = useNavigate();
   const [clips, setClips] = useState([]);
@@ -19,30 +27,35 @@ export default function Dashboard() {
   const [currentDate, setCurrentDate] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
   const [clipping, setClipping] = useState(false);
+  const [youtube, setYoutube] = useState(null);   // { connected, is_live, needs_reauth, channel_title }
+  const [notice, setNotice] = useState(null);     // { kind: 'clip'|'quota'|'error'|'info', text }
+  const [usage, setUsage] = useState(null);       // this month's clip usage vs plan
   const { agentStatus } = useAgentStatus();
 
-  // REAL FEATURE: Manually trigger clip capture
+  const showNotice = useCallback((kind, text, ms = 6000) => {
+    setNotice({ kind, text });
+    if (ms) setTimeout(() => setNotice((n) => (n && n.text === text ? null : n)), ms);
+  }, []);
+
+  // Manually trigger a clip capture on the streamer's PC
   const handleClipNow = async () => {
     setClipping(true);
     try {
       const res = await apiFetch('/api/moments/capture', { method: 'POST' });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
 
-      if (data.status === 'success') {
-        // Show success toast
-        alert('✅ Clip command sent! Your agent is capturing...');
-        // Refresh clips in a moment
-        setTimeout(fetchClipsAndStatus, 3000);
+      if (res.status === 402) {
+        showNotice('quota', data?.detail?.message || "You've used all your clips this month. Upgrade to keep clipping.", 0);
+      } else if (data.status === 'success') {
+        showNotice('info', 'Clip command sent — your agent is capturing. It will appear below in a few seconds.');
       } else if (data.status === 'agent_offline') {
-        // Show error: agent not connected
-        alert('❌ ' + data.message);
-        setAgentStatus('offline');
+        showNotice('error', 'Your Kazumee Agent is offline. Open KazumeeAgent on your streaming PC, then try again.');
       } else {
-        alert('⚠️ ' + (data.message || 'Clip capture failed'));
+        showNotice('error', data.message || data.detail || 'Clip capture failed');
       }
     } catch (err) {
       console.error('Clip capture error:', err);
-      alert('❌ Failed to send clip command. Check your connection.');
+      showNotice('error', 'Failed to send clip command. Check your connection.');
     } finally {
       setClipping(false);
     }
@@ -62,7 +75,17 @@ export default function Dashboard() {
     }));
   }, []);
 
-  const { isConnected } = useMomentWebSocket(handleMomentDetected, handleStatusUpdate);
+  // Live refresh: new clips / quota notices arrive over the authenticated socket
+  const handleLiveEvent = useCallback((message) => {
+    if (message.type === 'clip_created') {
+      fetchClipsAndStatus();
+      showNotice('clip', message.data?.source === 'manual' ? 'New clip captured 🎬' : 'Kazumee caught a moment — new clip added 🎬');
+    } else if (message.type === 'quota_reached') {
+      showNotice('quota', "You've hit this month's clip limit, so Kazumee paused auto-clipping. Upgrade to keep clipping.", 0);
+    }
+  }, [showNotice]);
+
+  const { isConnected } = useMomentWebSocket(handleMomentDetected, handleStatusUpdate, handleLiveEvent);
 
   useEffect(() => {
     setWsConnected(isConnected);
@@ -76,6 +99,24 @@ export default function Dashboard() {
       if (statusRes.ok) {
         const statusData = await statusRes.json();
         setMomentStatus(statusData.detector);
+      }
+
+      try {
+        const platRes = await apiFetch('/api/platforms');
+        if (platRes.ok) {
+          const plat = await platRes.json();
+          const yt = (plat.connections || []).find((c) => c.platform === 'youtube');
+          setYoutube(yt ? { ...yt, connected: true } : { connected: false });
+        }
+      } catch (err) {
+        console.warn('Failed to fetch platform status:', err);
+      }
+
+      try {
+        const billRes = await apiFetch('/api/billing');
+        if (billRes.ok) setUsage((await billRes.json()).usage);
+      } catch (err) {
+        console.warn('Failed to fetch usage:', err);
       }
 
       const clipsToShow = [];
@@ -108,6 +149,9 @@ export default function Dashboard() {
               views: 0,
               timestamp: new Date(clip.created_at).toLocaleString(),
               duration: clip.duration_seconds ? `${Math.round(clip.duration_seconds)}s` : '—',
+              durationSeconds: clip.duration_seconds || 0,
+              createdAt: clip.created_at,
+              requestedBy: clip.requested_by_type,
               status: clip.status || 'pending'
             })));
           }
@@ -158,6 +202,23 @@ export default function Dashboard() {
   }
 
   const initials = streamerName?.split(' ').map(n => n[0]).join('').toUpperCase() || 'ST';
+
+  const timedClips = clips.filter((c) => c.durationSeconds > 0);
+  const avgClipLength = timedClips.length
+    ? `${(timedClips.reduce((sum, c) => sum + c.durationSeconds, 0) / timedClips.length).toFixed(1)}s`
+    : '—';
+
+  const activity = [
+    ...(youtube?.is_live ? [{ key: 'live', label: 'Live on YouTube — watching chat', when: 'Now' }] : []),
+    ...clips
+      .filter((c) => c.createdAt)
+      .slice(0, youtube?.is_live ? 2 : 3)
+      .map((c) => ({
+        key: `clip-${c.id}`,
+        label: c.requestedBy === 'ai' ? 'Moment auto-clipped' : 'Clip captured',
+        when: `${humanizeSeconds((Date.now() - new Date(c.createdAt).getTime()) / 1000)} ago`,
+      })),
+  ];
 
   return (
     <div className={styles.dashboard}>
@@ -273,13 +334,45 @@ export default function Dashboard() {
               </div>
             </div>
 
+            {notice && (
+              <div
+                role="status"
+                style={{
+                  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+                  margin: '0 0 16px', padding: '12px 16px', borderRadius: '10px', fontSize: '14px',
+                  background: notice.kind === 'error' ? 'rgba(239,68,68,0.12)' : notice.kind === 'quota' ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.12)',
+                  border: `1px solid ${notice.kind === 'error' ? 'rgba(239,68,68,0.4)' : notice.kind === 'quota' ? 'rgba(245,158,11,0.4)' : 'rgba(16,185,129,0.4)'}`,
+                  color: '#e2e8f0',
+                }}
+              >
+                <span>{notice.text}</span>
+                <span style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                  {notice.kind === 'quota' && (
+                    <a href="/settings?tab=billing" style={{ color: '#fbbf24', fontWeight: 600, whiteSpace: 'nowrap' }}>See plans →</a>
+                  )}
+                  <button
+                    onClick={() => setNotice(null)}
+                    aria-label="Dismiss"
+                    style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: '16px' }}
+                  >×</button>
+                </span>
+              </div>
+            )}
+
             {/* Stats Grid - Creates width for U shape */}
             <div className={styles.statsGrid}>
               <div className={styles.statCard}>
                 <div className={styles.statLabel}>STATUS</div>
                 <div className={styles.statValue}>
-                  <span className={styles.liveDot}></span>
-                  LIVE
+                  {youtube?.connected && youtube?.is_live ? (
+                    <><span className={styles.liveDot}></span>LIVE</>
+                  ) : youtube?.connected && youtube?.needs_reauth ? (
+                    <a href="/settings?tab=connections" style={{ color: '#f59e0b', fontSize: '15px' }}>Reconnect YouTube</a>
+                  ) : youtube?.connected ? (
+                    <span style={{ color: '#94a3b8' }}>Offline</span>
+                  ) : (
+                    <a href="/settings?tab=connections" style={{ color: '#00d4ff', fontSize: '15px' }}>Connect YouTube</a>
+                  )}
                 </div>
               </div>
               <div className={styles.statCard}>
@@ -288,7 +381,7 @@ export default function Dashboard() {
               </div>
               <div className={styles.statCard}>
                 <div className={styles.statLabel}>MOMENTS</div>
-                <div className={styles.statValue}>{momentStatus?.total_moments || clips.filter(c => c.status === 'published').length}</div>
+                <div className={styles.statValue}>{clips.filter(c => c.requestedBy === 'ai').length}</div>
               </div>
               <div className={styles.statCard}>
                 <div className={styles.statLabel}>CLIPS GENERATED</div>
@@ -364,7 +457,7 @@ export default function Dashboard() {
                 </div>
                 <div className={styles.stat}>
                   <span>Last Moment</span>
-                  <strong>{(momentStatus.time_since_last_moment || 0).toFixed(0)}s ago</strong>
+                  <strong>{momentStatus.time_since_last_moment == null ? 'None yet' : `${humanizeSeconds(momentStatus.time_since_last_moment)} ago`}</strong>
                 </div>
               </div>
             )}
@@ -373,41 +466,41 @@ export default function Dashboard() {
               <h3>Quick Stats</h3>
               <div className={styles.stat}>
                 <span>Avg Clip Length</span>
-                <strong>{clips.length > 0 ? '41.7s' : '--'}</strong>
+                <strong>{avgClipLength}</strong>
               </div>
               <div className={styles.stat}>
-                <span>Total Views</span>
-                <strong>{clips.length > 0 ? clips.reduce((sum, c) => sum + (c.views || 0), 0).toLocaleString() : '0'}</strong>
+                <span>Clips This Month</span>
+                <strong>
+                  {usage ? (usage.plan.unlimited ? `${usage.clips_used}` : `${usage.clips_used} / ${usage.plan.monthly_clips}`) : '—'}
+                </strong>
               </div>
               <div className={styles.stat}>
-                <span>Published Clips</span>
-                <strong>{clips.filter(c => c.status === 'published').length}</strong>
+                <span>Plan</span>
+                <strong>
+                  <a href="/settings?tab=billing" style={{ color: 'inherit' }}>{usage ? usage.plan.name : '—'}</a>
+                </strong>
               </div>
             </div>
 
             <div className={styles.card}>
               <h3>Activity</h3>
-              <div className={styles.activity}>
-                <span className={styles.dot}></span>
-                <div>
-                  <p>Detection Active</p>
-                  <small>Now</small>
+              {activity.length === 0 ? (
+                <div className={styles.activity}>
+                  <span className={styles.dot}></span>
+                  <div>
+                    <p>No activity yet</p>
+                    <small>Go live with the agent running</small>
+                  </div>
                 </div>
-              </div>
-              <div className={styles.activity}>
-                <span className={styles.dot}></span>
-                <div>
-                  <p>Clip Published</p>
-                  <small>5 min ago</small>
+              ) : activity.map((item) => (
+                <div className={styles.activity} key={item.key}>
+                  <span className={styles.dot}></span>
+                  <div>
+                    <p>{item.label}</p>
+                    <small>{item.when}</small>
+                  </div>
                 </div>
-              </div>
-              <div className={styles.activity}>
-                <span className={styles.dot}></span>
-                <div>
-                  <p>Moment Detected</p>
-                  <small>12 min ago</small>
-                </div>
-              </div>
+              ))}
             </div>
           </aside>
         </div>

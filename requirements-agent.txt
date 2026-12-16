@@ -1,12 +1,19 @@
-# Agent-only dependencies (NOT for backend/Railway)
-# These are installed locally to build KazumeeAgent.exe with PyInstaller
-# Do NOT install on Railway backend — evdev (Linux dependency of pynput) will fail to compile
+# Kazumee Agent (Windows .exe) runtime dependencies — install into a python.org
+# 3.11 venv BEFORE running PyInstaller, or they won't be bundled.
+#
+#   py -3.11 -m venv .venv && .venv\Scripts\activate
+#   pip install -r requirements-agent.txt pyinstaller
+#   rm -rf build dist KazumeeAgent.spec
+#   pyinstaller --onedir --windowed --name KazumeeAgent --hidden-import pynput.keyboard kazumee-agent.py
+#   -> zip the WHOLE dist/KazumeeAgent folder (exe + _internal)
+#
+# Do NOT add these to the backend's requirements.txt (pynput pulls in evdev,
+# which fails to build on Linux servers).
 
-# Global hotkey support (Windows only)
-# Used in kazumee-agent.py:setup_hotkey_listener() for Ctrl+Shift+C capture
+obsws-python>=1.7
+websocket-client>=1.7
+requests>=2.32
+certifi>=2024.2.2
+pystray>=0.19
+pillow>=10.0
 pynput==1.8.2
-
-# Everything else comes from the main requirements.txt
-# To build the agent locally:
-#   pip install -r requirements.txt -r requirements-agent.txt
-#   pyinstaller KazumeeAgent.spec

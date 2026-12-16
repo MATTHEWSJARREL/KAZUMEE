@@ -35,8 +35,13 @@ import threading
 import ssl
 import urllib3
 
-# Suppress SSL warnings (Railway cert expired; test-only workaround)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# TLS is verified everywhere (the old Railway "expired cert" workaround that
+# disabled verification let anyone on the same network intercept agent tokens).
+try:
+    import certifi
+    CA_BUNDLE = certifi.where()
+except Exception:  # certifi ships with requests; this is just belt-and-braces
+    CA_BUNDLE = None
 
 try:
     import obsws_python as obs
@@ -65,8 +70,22 @@ OBS_HOST = os.getenv("OBS_HOST", "localhost")
 OBS_PORT = int(os.getenv("OBS_PORT", "4455"))
 OBS_PASSWORD = os.getenv("OBS_PASSWORD", "")
 
-CLOUD_WS_URL = os.getenv("CLOUD_WS_URL", "wss://kazumee-production.up.railway.app/api/ws/agent")
-INGEST_URL = os.getenv("INGEST_URL", "https://kazumee-production.up.railway.app/api/clips/ingest")
+# One stable domain for the Kazumee cloud, so moving hosts (Railway -> Fly.io -> ...)
+# never requires rebuilding/re-sending the agent. Precedence:
+#   KAZUMEE_API_URL env var  >  "api_url" in ~/.kazumee_agent_config.json  >  default
+DEFAULT_API_URL = "https://api.kazumee.app"
+
+
+def _derive_urls(api_url):
+    base = (api_url or DEFAULT_API_URL).strip().rstrip("/")
+    ws_base = "wss://" + base[len("https://"):] if base.startswith("https://") else "ws://" + base[len("http://"):]
+    return base, f"{ws_base}/api/ws/agent", f"{base}/api/clips/ingest"
+
+
+API_URL, CLOUD_WS_URL, INGEST_URL = _derive_urls(os.getenv("KAZUMEE_API_URL"))
+# Legacy per-URL overrides still win if set
+CLOUD_WS_URL = os.getenv("CLOUD_WS_URL", CLOUD_WS_URL)
+INGEST_URL = os.getenv("INGEST_URL", INGEST_URL)
 
 STREAMER_TOKEN = None
 OBS_PASSWORD = None
@@ -129,12 +148,11 @@ def save_config(config):
 def validate_token(token):
     """Validate token against backend. Returns True if valid."""
     try:
-        backend_url = INGEST_URL.rsplit('/api/', 1)[0]  # https://kazumee-production.up.railway.app
+        backend_url = INGEST_URL.rsplit('/api/', 1)[0]
         r = requests.post(
             f"{backend_url}/api/agent/token-verify",
             headers={"Authorization": f"Bearer {token}"},
             timeout=5,
-            verify=False
         )
         return r.status_code == 200
     except:
@@ -479,12 +497,17 @@ def upload_clip(path):
                     files={"clip": (os.path.basename(path), f, "video/mp4")},
                     data={"ts": time.time(), "source": "auto"},
                     timeout=300,
-                    verify=False,
                 )
 
             if r.ok:
                 clip_id = r.json().get("id", "unknown")
                 status("ok", f"Clip uploaded! ID: {clip_id}")
+                return
+            if r.status_code == 402:
+                status("err", "Monthly clip limit reached on your Kazumee plan — upgrade in Settings > Plan & Billing. Clip not uploaded.")
+                return
+            if r.status_code in (401, 403):
+                status("err", "Kazumee rejected this agent's token. Generate a new token in Settings > Agent Token and re-run setup.")
                 return
             else:
                 status("err", f"Upload failed ({r.status_code}): {r.text[:200]}")
@@ -510,8 +533,10 @@ class CloudSide:
         """Hold WebSocket connection to cloud forever."""
         while True:
             try:
-                # Skip SSL verification (Railway cert expired; test-only workaround)
-                ssl_opts = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
+                # Verified TLS (certifi CA bundle) for wss:// — ignored for local ws://
+                ssl_opts = {"cert_reqs": ssl.CERT_REQUIRED, "check_hostname": True}
+                if CA_BUNDLE:
+                    ssl_opts["ca_certs"] = CA_BUNDLE
 
                 ws = websocket.WebSocketApp(
                     CLOUD_WS_URL,
@@ -635,6 +660,11 @@ def main():
 
     STREAMER_TOKEN = config.get("streamer_token")
     OBS_PASSWORD = config.get("obs_password", "")
+
+    # Optional backend override saved in the config file (env var still wins)
+    global API_URL, CLOUD_WS_URL, INGEST_URL
+    if config.get("api_url") and not os.getenv("KAZUMEE_API_URL"):
+        API_URL, CLOUD_WS_URL, INGEST_URL = _derive_urls(config["api_url"])
 
     if not STREAMER_TOKEN:
         status("err", "No valid token in config. Exiting.")

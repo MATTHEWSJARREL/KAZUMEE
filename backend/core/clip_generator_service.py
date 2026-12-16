@@ -53,7 +53,13 @@ class ClipGeneratorService:
                        f"agent will capture real OBS buffer (not using backend fallback)")
             return
 
-        # No agent connected: use backend fallback (test video for demo/testing)
+        # No agent connected. Real clips can ONLY come from the streamer's agent, so in
+        # production we do nothing (never fabricate a clip from the bundled demo video).
+        # Local demos can opt in with ENABLE_DEMO_CLIPS=true.
+        if (os.getenv("ENABLE_DEMO_CLIPS") or "").strip().lower() not in ("1", "true", "yes"):
+            logger.info(f"[CLIP GENERATOR] Streamer {moment.streamer_id}: agent offline — moment skipped (no demo clips in production)")
+            return
+
         if self.is_processing:
             logger.debug(f"[CLIP GENERATOR] Skipping (already processing)")
             return

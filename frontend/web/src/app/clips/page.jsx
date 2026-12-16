@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Home, Video, TrendingUp, Settings, LogOut, Bell, Search, Eye, CheckCircle, Clock, Trash2, Download, Share2, Copy, Check, Smartphone, ThumbsUp, ThumbsDown, Play, Loader } from 'lucide-react';
 import { apiFetch, getAuthToken } from '@/lib/apiClient';
+import { useMomentWebSocket } from '@/hooks/useMomentWebSocket';
 import styles from './clips.module.css';
 import VerticalPreviewModal from './VerticalPreviewModal';
 import VideoPlayerModal from './VideoPlayerModal';
@@ -148,6 +149,12 @@ export default function ClipsPage() {
     }
   };
 
+  // Live refresh: a clip that lands while this page is open shows up immediately
+  const fetchClipsRef = useRef(null);
+  useMomentWebSocket(null, null, (message) => {
+    if (message.type === 'clip_created') fetchClipsRef.current?.();
+  });
+
   const fetchClips = async () => {
     try {
       setLoading(true);
@@ -217,6 +224,7 @@ export default function ClipsPage() {
       setLoading(false);
     }
   };
+  fetchClipsRef.current = fetchClips;
 
   const filteredClips = filter === 'all'
     ? clips

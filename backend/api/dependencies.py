@@ -48,7 +48,8 @@ def require_feature(feature: str):
     def _dependency(streamer: Streamer = Depends(get_current_streamer)) -> Streamer:
         if is_viewer_feature(feature):
             return streamer
-        tier = str(streamer.subscription_tier or "free").strip().lower() or "free"
+        from backend.core.plans import effective_tier
+        tier = effective_tier(streamer)  # expired/unpaid subscriptions fall back to free
         allowed = TIER_FEATURES.get(tier, TIER_FEATURES["free"])
         if feature not in allowed:
             raise HTTPException(

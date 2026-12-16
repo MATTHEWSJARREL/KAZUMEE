@@ -82,13 +82,17 @@ class HTTPSRedirectMiddleware(BaseHTTPMiddleware):
     """Redirect HTTP to HTTPS in production"""
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        if IS_PROD and request.url.scheme == "http":
-            # Only redirect if not from health check
-            if request.url.path not in ("/health", "/monitoring/health"):
+        # Behind Fly.io / Railway / any TLS-terminating proxy the app sees plain
+        # http; the original scheme is in X-Forwarded-Proto. Only redirect when
+        # the CLIENT really used http, or we'd 307-loop forever.
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        client_scheme = forwarded_proto or request.url.scheme
+        if IS_PROD and client_scheme == "http":
+            if request.url.path not in ("/health", "/monitoring/health", "/api/health"):
                 logger.warning(f"Redirecting HTTP to HTTPS: {request.url}")
                 return Response(
                     status_code=307,
-                    headers={"Location": request.url.replace("http://", "https://")}
+                    headers={"Location": str(request.url.replace(scheme="https"))}
                 )
 
         return await call_next(request)

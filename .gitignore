@@ -63,3 +63,7 @@ backend/wake_signal.tmp
 .tmp_test_auth.json
 health_output.json
 click-*.dist-info/
+
+# Clip media generated locally / by tests (already-tracked files are unaffected)
+backend/data/clips/**/*.mp4
+backend/data/clips/*.mp4

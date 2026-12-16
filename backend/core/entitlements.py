@@ -49,3 +49,11 @@ def require_feature(user_tier: str, feature: str) -> None:
     ok, min_tier = check_tier_feature(user_tier, feature)
     if not ok:
         raise TierFeatureError(feature=feature, current_tier=user_tier, minimum_tier=min_tier)
+
+
+# Features every viewer gets regardless of the streamer's plan.
+_VIEWER_FEATURES = {"viewer_basics"}
+
+
+def is_viewer_feature(feature: str) -> bool:
+    return (feature or "").strip().lower() in _VIEWER_FEATURES

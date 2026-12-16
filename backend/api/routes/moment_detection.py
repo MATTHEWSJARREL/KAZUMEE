@@ -23,6 +23,21 @@ router = APIRouter(prefix="/api/moments", tags=["MomentDetection"])
 # MOMENT-TO-AGENT BRIDGE
 # ==============================================================================
 
+def _quota_check(streamer_id: int) -> tuple[bool, dict]:
+    """Plan quota pre-check before asking an agent to capture. Fails open on DB errors."""
+    try:
+        from backend.database.session import SessionLocal
+        from backend.core.plans import can_create_clip
+        db = SessionLocal()
+        try:
+            return can_create_clip(db, int(streamer_id))
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning(f"[QUOTA] check failed for streamer {streamer_id}, allowing: {e}")
+        return True, {}
+
+
 async def on_moment_detected_send_clip_command(moment: DetectedMoment):
     """
     Callback: When moment is detected, send clip command to ONLY that streamer's agent.
@@ -34,6 +49,12 @@ async def on_moment_detected_send_clip_command(moment: DetectedMoment):
 
         streamer_id = moment.streamer_id
         all_connected = list(connected_agents.keys())
+
+        allowed, usage = _quota_check(streamer_id)
+        if not allowed:
+            logger.info(f"[MOMENT→AGENT] Streamer {streamer_id} is at their monthly clip limit — skipping capture")
+            await push_to_streamer(streamer_id, "quota_reached", usage)
+            return
 
         logger.info(f"[MOMENT→AGENT] on_moment_detected_send_clip_command() registry id={id(connected_agents)}")
         logger.info(f"[MOMENT→AGENT] 🎬 MOMENT FIRED for streamer {streamer_id} | "
@@ -162,16 +183,15 @@ async def on_audio_event(
 
 
 @router.get("/status")
-async def detector_status():
-    """Get real-time detector status."""
+async def detector_status(current_user = Depends(get_current_user)):
+    """Real-time detector status for the authenticated streamer (registry summary otherwise)."""
     from backend.core.moment_detector import get_detector
     detector = get_detector()
-    status = detector.get_status()
-
+    streamer_id = get_streamer_id_for_user(current_user) if current_user else None
     return {
         "status": "ok",
-        "detector": status,
-        "callbacks_registered": len(detector._callbacks),  # Debug: show how many callbacks
+        "detector": detector.get_status(streamer_id) if streamer_id else {"default_sensitivity": detector.default_sensitivity},
+        "callbacks_registered": len(detector._callbacks),
     }
 
 @router.get("/debug/callbacks")
@@ -216,6 +236,14 @@ async def manual_clip_capture(
         logger.info(f"[CLIP NOW] manual_clip_capture() called for streamer {streamer_id}")
         logger.info(f"[CLIP NOW] registry id={id(connected_agents)}")
 
+        allowed, usage = _quota_check(streamer_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=402,
+                detail={"code": "CLIP_LIMIT_REACHED", "usage": usage,
+                        "message": "You've used all your clips for this month. Upgrade to keep clipping."},
+            )
+
         # Send clip command to agent
         success = await send_clip_command_to_agent(streamer_id)
 
@@ -232,34 +260,40 @@ async def manual_clip_capture(
                 "action": "none"
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Clip capture failed: {e}")
         raise HTTPException(status_code=500, detail=f"Clip capture error: {str(e)}")
 
 
 @router.post("/test")
-async def test_moment_detection(background_tasks: BackgroundTasks, streamer_id: int = 1):
+async def test_moment_detection(
+    background_tasks: BackgroundTasks,
+    current_user = Depends(get_current_user),
+):
     """
-    TEST ONLY: Simulate a moment detection for testing.
-    (Kept for backward compatibility with test scripts.)
+    Simulate a hype moment for the AUTHENTICATED streamer only.
+    (Previously took an arbitrary ?streamer_id= with no auth, which let anyone
+    trigger captures on any streamer's PC.)
     """
+    streamer_id = get_streamer_id_for_user(current_user)
+    if not streamer_id:
+        raise HTTPException(status_code=401, detail="Sign in as a streamer to run a test moment")
     ensure_agent_callback_registered()
     try:
         from backend.core.moment_detector import get_detector
         detector = get_detector()
 
-        # Simulate realistic chat spike with hype indicators
         hype_messages = ["PogChamp", "OMEGALUL", "clip it", "insane", "no way", "WHAT", "W W W", "hype hype", "!!!"]
         for i in range(15):
-            msg = hype_messages[i % len(hype_messages)]
-            detector.add_chat_message(streamer_id=streamer_id, source="test", message=msg)
-
-        # Simulate audio spike
+            detector.add_chat_message(streamer_id=streamer_id, source="test", message=hype_messages[i % len(hype_messages)])
         detector.add_audio_peak(streamer_id=streamer_id, peak_value=0.75, source="test")
 
         return {
             "status": "test_moment_sent",
             "message": "Simulated realistic hype moment (15 messages + audio)",
+            "streamer_id": streamer_id,
         }
 
     except Exception as e:
@@ -268,21 +302,14 @@ async def test_moment_detection(background_tasks: BackgroundTasks, streamer_id: 
 
 
 @router.post("/reset")
-async def reset_detector():
-    """Reset detector buffers for new stream"""
-    try:
-        from backend.core.moment_detector import get_detector
-        detector = get_detector()
-        detector.reset()
-
-        return {
-            "status": "ok",
-            "message": "Detector reset for new stream",
-        }
-
-    except Exception as e:
-        logger.error(f"Reset failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def reset_detector(current_user = Depends(get_current_user)):
+    """Reset the authenticated streamer's detector for a new stream."""
+    streamer_id = get_streamer_id_for_user(current_user)
+    if not streamer_id:
+        raise HTTPException(status_code=401, detail="Sign in as a streamer")
+    from backend.core.moment_detector import get_detector
+    get_detector().reset(streamer_id)
+    return {"status": "ok", "message": "Detector reset for new stream", "streamer_id": streamer_id}
 
 
 def wire_detector_to_clip_generator():
@@ -373,72 +400,99 @@ def wire_detector_to_auto_clip_fallback():
 # NOTE: Wiring happens in backend/main.py lifespan after ClipGeneratorService is initialized
 
 
-# Global WebSocket manager for moment updates
-_websocket_clients = []
+# Per-streamer WebSocket registry for dashboard live updates.
+# SECURITY: every client must authenticate and only ever receives events for
+# its own streamer_id (previously this socket was unauthenticated and broadcast
+# every streamer's moments to every connected client).
+_websocket_clients: list[tuple[WebSocket, int]] = []
+
+
+def _resolve_ws_streamer_id(token: str) -> Optional[int]:
+    """Resolve a dashboard WebSocket token (session token or short-lived stream token) to a streamer_id."""
+    if not token:
+        return None
+    from backend.core.auth import (
+        verify_stream_access_token,
+        get_user_from_token,
+    )
+    claims = verify_stream_access_token(token)
+    if claims and claims.get("sid") is not None:
+        try:
+            return int(claims["sid"])
+        except (TypeError, ValueError):
+            return None
+    user = get_user_from_token(token)
+    if not user:
+        return None
+    sid = get_streamer_id_for_user(user)
+    return int(sid) if sid else None
 
 
 @router.websocket("/ws/updates")
 async def websocket_moment_updates(websocket: WebSocket):
-    """WebSocket endpoint for real-time moment detection updates."""
+    """Authenticated WebSocket for real-time dashboard updates (moments + new clips)."""
+    token = (websocket.query_params.get("token") or "").strip()
+    streamer_id = _resolve_ws_streamer_id(token)
+    if not streamer_id:
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
-    _websocket_clients.append(websocket)
-    logger.info(f"✅ WebSocket client connected. Total: {len(_websocket_clients)}")
+    entry = (websocket, streamer_id)
+    _websocket_clients.append(entry)
+    logger.info(f"[LIVE WS] client connected for streamer {streamer_id}. Total: {len(_websocket_clients)}")
 
     try:
-        # Send initial connection confirmation
         await websocket.send_text(json.dumps({
             "type": "connection_established",
-            "message": "Connected to moment detection service"
+            "message": "Connected to moment detection service",
+            "streamer_id": streamer_id,
         }))
 
         while True:
             try:
-                # Wait for messages with a timeout to allow heartbeat
                 data = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
-
                 if data == "ping":
                     await websocket.send_text(json.dumps({"type": "pong"}))
-                    logger.debug("WebSocket ping/pong")
             except asyncio.TimeoutError:
-                # Send periodic status update as heartbeat
-                try:
-                    from backend.core.moment_detector import get_detector
-                    detector = get_detector()
-                    status = detector.get_status()
-                    await websocket.send_text(json.dumps({
-                        "type": "heartbeat",
-                        "detector_status": status
-                    }))
-                except Exception as e:
-                    logger.warning(f"Failed to send heartbeat: {e}")
+                await websocket.send_text(json.dumps({"type": "heartbeat"}))
 
     except Exception as e:
-        logger.warning(f"❌ WebSocket error: {e}")
+        logger.debug(f"[LIVE WS] closed: {e}")
     finally:
-        if websocket in _websocket_clients:
-            _websocket_clients.remove(websocket)
-        logger.info(f"⏸️  WebSocket client disconnected. Total: {len(_websocket_clients)}")
+        if entry in _websocket_clients:
+            _websocket_clients.remove(entry)
+        logger.info(f"[LIVE WS] client disconnected for streamer {streamer_id}. Total: {len(_websocket_clients)}")
+
+
+async def push_to_streamer(streamer_id: int, event_type: str, data: dict) -> int:
+    """Send an event to every dashboard socket belonging to ONE streamer. Returns clients reached."""
+    try:
+        target = int(streamer_id)
+    except (TypeError, ValueError):
+        return 0
+    message = json.dumps({"type": event_type, "data": data})
+    sent = 0
+    for entry in list(_websocket_clients):
+        ws, sid = entry
+        if sid != target:
+            continue
+        try:
+            await ws.send_text(message)
+            sent += 1
+        except Exception:
+            if entry in _websocket_clients:
+                _websocket_clients.remove(entry)
+    return sent
 
 
 async def broadcast_moment_update(update_data):
-    """Broadcast moment detection update to all connected WebSocket clients."""
-    message = json.dumps({
-        "type": "moment_update",
-        "data": update_data
-    })
-
-    disconnected = []
-    for client in _websocket_clients:
-        try:
-            await client.send_text(message)
-        except Exception as e:
-            logger.warning(f"Failed to send WebSocket update: {e}")
-            disconnected.append(client)
-
-    # Clean up disconnected clients
-    for client in disconnected:
-        if client in _websocket_clients:
-            _websocket_clients.remove(client)
+    """Send a moment update to the owning streamer's dashboards only."""
+    streamer_id = update_data.get("streamer_id")
+    if streamer_id is None:
+        logger.warning("[LIVE WS] moment update without streamer_id dropped (refusing to broadcast)")
+        return
+    await push_to_streamer(streamer_id, "moment_update", update_data)
 
 
 def wire_detector_to_websocket():
@@ -452,6 +506,7 @@ def wire_detector_to_websocket():
         """Broadcast moment detection via WebSocket."""
         try:
             await broadcast_moment_update({
+                "streamer_id": moment.streamer_id,
                 "moment_id": moment.moment_id,
                 "combined_score": moment.combined_score,
                 "context": moment.context,
