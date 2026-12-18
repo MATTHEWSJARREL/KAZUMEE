@@ -165,6 +165,14 @@ def _ensure_runtime_schema_compatibility():
         "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS subscription_tier varchar(32) DEFAULT 'free'",
         "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS subscription_status varchar(32) DEFAULT 'inactive'",
         "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS subscription_will_cancel boolean DEFAULT false",
+        "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS ls_subscription_id varchar",
+        "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS ls_customer_id varchar",
+        "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS ls_customer_portal_url varchar",
+        "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS subscription_renews_at timestamptz",
+        "ALTER TABLE streamers ADD COLUMN IF NOT EXISTS subscription_ends_at timestamptz",
+        "CREATE INDEX IF NOT EXISTS ix_streamers_ls_subscription_id ON streamers (ls_subscription_id)",
+        "CREATE INDEX IF NOT EXISTS ix_clips_streamer_created ON clips (streamer_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_stream_events_type_id ON stream_events (event_type, id)",
         "ALTER TABLE viewers ADD COLUMN IF NOT EXISTS user_id integer",
         "ALTER TABLE viewers ADD COLUMN IF NOT EXISTS active_streamer_id integer",
         "ALTER TABLE viewers ADD COLUMN IF NOT EXISTS platform_user_id varchar",
@@ -1099,6 +1107,10 @@ app.include_router(clip_generator_router.router, tags=["ClipGenerator"])
 app.include_router(obs_router.router, tags=["OBS"])
 app.include_router(monitoring_router.router, tags=["Monitoring"])
 app.include_router(agent.router, prefix="/api", tags=["Agent"])
+from backend.api.routes import platforms as platforms_router
+from backend.api.routes import billing as billing_router
+app.include_router(platforms_router.router)
+app.include_router(billing_router.router)
 
 
 
@@ -2534,5 +2546,9 @@ if __name__ == "__main__":
         port=port,
         reload=False,
         workers=1,  # CRITICAL: in-memory registry requires single worker
+        proxy_headers=True,          # trust X-Forwarded-Proto/For from Fly's edge proxy
+        forwarded_allow_ips="*",
+        ws_ping_interval=20,         # keep agent + dashboard sockets alive through the proxy
+        ws_ping_timeout=20,
     )
     

@@ -1,0 +1,56 @@
+# Kazumee backend on Fly.io
+#
+# First deploy: see DEPLOY_FLY.md (volume + secrets must exist before `fly deploy`).
+#
+# IMPORTANT: Kazumee keeps the connected-agent registry IN MEMORY, so the API
+# must run as exactly ONE machine with ONE worker (same rule as on Railway).
+# Never `fly scale count 2` until the registry moves to Redis pub/sub.
+
+app = "kazumee-api"            # change if the name is taken; must match `fly apps create`
+primary_region = "fra"         # Frankfurt — same region as the Neon database (every request makes several DB queries)
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  APP_ENV = "production"
+  PORT = "8000"
+  CLIPS_STORAGE_PATH = "/app/data/clips"
+  ENABLE_DEMO_SEED = "false"
+  # FRONTEND_URL, FRONTEND_ORIGINS and YOUTUBE_REDIRECT_URI are set with
+  # `fly secrets set` so they can change (Vercel preview -> production,
+  # fly.dev -> api.kazumee.app) without editing this file. See DEPLOY_FLY.md.
+
+# Persistent clip + thumbnail storage (survives deploys/restarts)
+[mounts]
+  source = "kazumee_clips"
+  destination = "/app/data/clips"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  # Agents hold a long-lived WebSocket — the machine must never sleep.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 400
+    hard_limit = 500
+
+  [[http_service.checks]]
+    grace_period = "30s"
+    interval = "15s"
+    method = "GET"
+    path = "/api/health"
+    timeout = "5s"
+
+[[vm]]
+  # ffmpeg transcodes need some headroom; 1 shared CPU / 1 GB is ~$6–8/mo
+  size = "shared-cpu-1x"
+  memory = "1gb"
+
+[deploy]
+  # One machine + a volume = no rolling overlap; brief restart on deploy is expected.
+  strategy = "immediate"

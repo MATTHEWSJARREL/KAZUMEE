@@ -8,6 +8,8 @@ import logging
 from datetime import datetime
 import shutil
 import uuid
+import asyncio
+import subprocess
 
 from backend.database.session import get_db, SessionLocal
 from backend.database.models.clip import Clip
@@ -78,6 +80,52 @@ def transcode_clip_to_mp4(input_path: str, output_path: str = None) -> bool:
 	except Exception as e:
 		logger.error(f"[TRANSCODE] error: {e}")
 		return False
+
+
+def _resolve_stream_session_id(db: Session, streamer_id: int) -> int:
+	"""
+	The streamer's current stream session: reuse one started in the last 12h that
+	hasn't ended, otherwise open a new one. (Ingest used to hardcode session 1,
+	which breaks on a fresh database and mixes every streamer into one session.)
+	"""
+	from datetime import timedelta, timezone as _tz
+	from backend.database.models.stream_session import StreamSession
+
+	cutoff = datetime.now(_tz.utc) - timedelta(hours=12)
+	session = (
+		db.query(StreamSession)
+		.filter(StreamSession.streamer_id == streamer_id, StreamSession.end_time.is_(None),
+		        StreamSession.start_time >= cutoff)
+		.order_by(StreamSession.id.desc())
+		.first()
+	)
+	if session is None:
+		session = StreamSession(streamer_id=streamer_id, status="live")
+		db.add(session)
+		db.flush()
+	return session.id
+
+
+async def _push_live(streamer_id: int, event_type: str, data: dict) -> None:
+	"""Best-effort push to the streamer's open dashboards; never breaks the request."""
+	try:
+		from backend.api.routes.moment_detection import push_to_streamer
+		await push_to_streamer(streamer_id, event_type, data)
+	except Exception as e:
+		logger.debug(f"[LIVE WS] push failed: {e}")
+
+
+def probe_duration_seconds(file_path: str) -> float:
+	"""Clip duration via ffprobe; 0 if unavailable."""
+	try:
+		result = subprocess.run(
+			["ffprobe", "-v", "error", "-show_entries", "format=duration",
+			 "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+			capture_output=True, text=True, timeout=10,
+		)
+		return round(float(result.stdout.strip()), 2) if result.returncode == 0 else 0.0
+	except Exception:
+		return 0.0
 
 
 def get_clip_codec_info(file_path: str) -> dict:
@@ -1011,6 +1059,17 @@ async def ingest_clip(
 		if not streamer_id:
 			raise HTTPException(status_code=401, detail="Invalid or expired agent token")
 
+		# Plan quota (authoritative check — moment/manual paths also pre-check)
+		from backend.core.plans import can_create_clip
+		allowed, usage = can_create_clip(db, streamer_id)
+		if not allowed:
+			logger.info(f"[INGEST] Streamer {streamer_id} hit monthly clip limit; rejecting upload")
+			await _push_live(streamer_id, "quota_reached", usage)
+			raise HTTPException(
+				status_code=402,
+				detail={"code": "CLIP_LIMIT_REACHED", "usage": usage},
+			)
+
 		# Validate file
 		if not clip.filename or not clip.content_type or "video" not in clip.content_type:
 			raise HTTPException(status_code=400, detail="Invalid video file")
@@ -1028,12 +1087,12 @@ async def ingest_clip(
 		logger.info(f"[INGEST] Saved raw file {file_uuid} ({file_size_orig} bytes) for streamer {streamer_id}")
 
 		# Check original codec
-		codec_info = get_clip_codec_info(file_path)
+		codec_info = await asyncio.to_thread(get_clip_codec_info, file_path)
 		logger.info(f"[INGEST] Original codec: container={codec_info.get('container')}, "
 		           f"video={codec_info.get('video_codec')}, audio={codec_info.get('audio_codec')}")
 
 		# Transcode to browser-safe MP4/H.264/AAC (+faststart for streaming)
-		transcode_success = transcode_clip_to_mp4(file_path)
+		transcode_success = await asyncio.to_thread(transcode_clip_to_mp4, file_path)
 
 		if transcode_success:
 			file_size = os.path.getsize(file_path)
@@ -1045,7 +1104,7 @@ async def ingest_clip(
 		# Extract thumbnail (first frame at ~1s)
 		thumbnail_path = None
 		thumbnail_file = os.path.join(BASE_CLIPS_DIR, f"{file_uuid}_thumb.jpg")
-		if extract_thumbnail(file_path, thumbnail_file):
+		if await asyncio.to_thread(extract_thumbnail, file_path, thumbnail_file):
 			thumbnail_path = thumbnail_file
 			logger.info(f"[INGEST] Thumbnail created: {thumbnail_path}")
 		else:
@@ -1053,7 +1112,7 @@ async def ingest_clip(
 
 		# Create DB record (minimal, will be enriched by processing pipeline)
 		new_clip = Clip(
-			stream_session_id=1,  # Default session (TODO: resolve from streamer)
+			stream_session_id=_resolve_stream_session_id(db, streamer_id),
 			streamer_id=streamer_id,
 			title=f"Auto-detected clip {file_uuid[:8]}",
 			description="Clip detected by autonomous agent",
@@ -1062,7 +1121,7 @@ async def ingest_clip(
 			requested_by_name="Kazumee Agent",
 			file_path=file_path,
 			thumbnail_path=thumbnail_path,  # Set thumbnail path if extracted
-			duration_seconds=0,  # Will be calculated by processing pipeline
+			duration_seconds=await asyncio.to_thread(probe_duration_seconds, file_path),
 			quality_score=0.5,  # Default; will be updated
 		)
 		db.add(new_clip)
@@ -1080,6 +1139,17 @@ async def ingest_clip(
 			event_type="EXTRACTION_STARTED",
 			payload={"clip_id": str(new_clip.id), "source": source}
 		)
+
+		# Live-refresh: tell this streamer's open dashboards a clip landed
+		await _push_live(streamer_id, "clip_created", {
+			"id": new_clip.id,
+			"title": new_clip.title,
+			"status": new_clip.status,
+			"duration_seconds": new_clip.duration_seconds,
+			"requested_by_type": new_clip.requested_by_type,
+			"source": source,
+			"created_at": new_clip.created_at.isoformat() if new_clip.created_at else None,
+		})
 
 		return {
 			"id": new_clip.id,

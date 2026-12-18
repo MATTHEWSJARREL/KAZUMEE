@@ -6,13 +6,32 @@ import { Home, Video, TrendingUp, Settings as SettingsIcon, LogOut, Bell, Search
 import { useAgentStatus } from '@/hooks/useAgentStatus';
 import { apiFetch, getAuthToken } from '@/lib/apiClient';
 import styles from './settings.module.css';
+import PlatformConnections from '@/components/settings/PlatformConnections';
+import BillingPanel from '@/components/settings/BillingPanel';
 
 export default function SettingsPage() {
   const navigate = useNavigate();
   const [streamerName, setStreamerName] = useState('');
   const [streamerEmail, setStreamerEmail] = useState('');
   const [currentDate, setCurrentDate] = useState('');
-  const [activeTab, setActiveTab] = useState('general');
+  // Deep links: /settings?tab=connections|billing, plus OAuth/checkout return params
+  const [returnParams] = useState(() => {
+    if (typeof window === 'undefined') return {};
+    const q = new URLSearchParams(window.location.search);
+    return { tab: q.get('tab'), youtube: q.get('youtube'), reason: q.get('reason'), billing: q.get('billing') };
+  });
+  const [activeTab, setActiveTab] = useState(() => {
+    if (returnParams.youtube) return 'connections';
+    if (returnParams.billing) return 'billing';
+    if (['general', 'detection', 'publishing', 'notifications', 'agent', 'connections', 'billing'].includes(returnParams.tab)) return returnParams.tab;
+    return 'general';
+  });
+  useEffect(() => {
+    // Clean the URL so a refresh doesn't replay the "connected!" banner
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
   const [saving, setSaving] = useState(false);
 
   // Agent state
@@ -215,7 +234,6 @@ export default function SettingsPage() {
             </div>
             <button className={styles.notifBtn}>
               <Bell size={20} />
-              <span className={styles.badge}>3</span>
             </button>
             <div className={styles.userNav}>
               <div className={styles.avatarBg}>{getInitials(streamerName)}</div>
@@ -227,6 +245,18 @@ export default function SettingsPage() {
         <div className={styles.settingsContainer}>
           {/* Tabs */}
           <div className={styles.tabs}>
+            <button
+              className={`${styles.tab} ${activeTab === 'connections' ? styles.active : ''}`}
+              onClick={() => setActiveTab('connections')}
+            >
+              Connections
+            </button>
+            <button
+              className={`${styles.tab} ${activeTab === 'billing' ? styles.active : ''}`}
+              onClick={() => setActiveTab('billing')}
+            >
+              Plan &amp; Billing
+            </button>
             <button
               className={`${styles.tab} ${activeTab === 'general' ? styles.active : ''}`}
               onClick={() => setActiveTab('general')}
@@ -261,6 +291,9 @@ export default function SettingsPage() {
 
           {/* Tab Content */}
           <div className={styles.tabContent}>
+            {activeTab === 'connections' && <PlatformConnections initialResult={returnParams} />}
+            {activeTab === 'billing' && <BillingPanel initialResult={returnParams} />}
+
             {/* General Tab */}
             {activeTab === 'general' && (
               <div className={styles.section}>
@@ -290,7 +323,6 @@ export default function SettingsPage() {
                   <h4>Account Information</h4>
                   <p>Email: <strong>{streamerEmail}</strong></p>
                   <p>Role: <strong>Streamer</strong></p>
-                  <p>Member since: <strong>July 22, 2026</strong></p>
                 </div>
               </div>
             )}
@@ -674,7 +706,8 @@ export default function SettingsPage() {
             )}
           </div>
 
-          {/* Save Button */}
+          {/* Save Button (Connections & Billing save on their own) */}
+          {activeTab !== 'connections' && activeTab !== 'billing' && (
           <div className={styles.saveSection}>
             <button
               className={`${styles.saveBtn} ${saving ? styles.saving : ''}`}
@@ -685,6 +718,7 @@ export default function SettingsPage() {
               {saving ? 'Saving...' : 'Save Settings'}
             </button>
           </div>
+          )}
         </div>
       </div>
     </div>

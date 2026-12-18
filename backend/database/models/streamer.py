@@ -20,6 +20,12 @@ class Streamer(Base):
     subscription_tier = Column(String, default="free")
     subscription_status = Column(String, default="inactive")
     subscription_will_cancel = Column(Boolean, default=False)
+    # Lemon Squeezy billing
+    ls_subscription_id = Column(String, nullable=True, index=True)
+    ls_customer_id = Column(String, nullable=True)
+    ls_customer_portal_url = Column(String, nullable=True)
+    subscription_renews_at = Column(DateTime(timezone=True), nullable=True)
+    subscription_ends_at = Column(DateTime(timezone=True), nullable=True)
     
     onboarding_complete = Column(Boolean, default=False)
 

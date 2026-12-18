@@ -16,7 +16,7 @@ import os
 
 # WebSocket endpoint for agent connections
 AGENT_WS_PATH = "/ws/agent"
-AGENT_WS_URL = os.getenv("AGENT_WS_URL", "wss://kazumee-production.up.railway.app/ws/agent")
+AGENT_WS_URL = os.getenv("AGENT_WS_URL", "wss://api.kazumee.app/api/ws/agent")
 
 # HTTP endpoints for agent
 AGENT_TOKEN_ENDPOINT = "/api/agent/token"

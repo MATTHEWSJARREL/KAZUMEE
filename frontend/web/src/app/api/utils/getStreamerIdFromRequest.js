@@ -12,7 +12,7 @@ export async function getStreamerIdFromRequest(request) {
     }
 
     const token = authHeader.slice(7); // Remove 'Bearer ' prefix
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || 'https://kazumee-production.up.railway.app';
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || 'https://api.kazumee.app';
 
     // Verify token with backend and get streamer_id
     const response = await fetch(`${backendUrl}/api/users/me`, {
