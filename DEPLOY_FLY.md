@@ -49,7 +49,7 @@ fly apps create kazumee-api        # if taken, pick another name and update `app
 ## 2. Postgres
 
 Use any managed Postgres. **Neon's free tier** is plenty to start: create a project in
-the region closest to Johannesburg and copy the **pooled** connection string.
+AWS Europe (Frankfurt) — the Fly app runs in `fra` next to it and copy the **pooled** connection string.
 
 Move your data from Railway (run on your PC with Postgres client tools installed):
 
@@ -63,7 +63,7 @@ New billing columns and indexes are added automatically on first boot.
 ## 3. Clip storage volume
 
 ```bash
-fly volumes create kazumee_clips --region jnb --size 10
+fly volumes create kazumee_clips --region fra --size 10
 ```
 
 Existing MP4s on Railway's volume are optional to copy. DB rows survive, and new clips
@@ -133,7 +133,17 @@ fly secrets set \
   GROQ_API_KEY="<new key>"
 ```
 
-Non-secret config (region, CORS origin, redirect URI, clip path) is already in `fly.toml`.
+Also set where the dashboard lives and where Google sends users back (change these later
+when you move from the Vercel preview / `fly.dev` to production / `api.kazumee.app`):
+
+```bash
+fly secrets set \
+  FRONTEND_URL="https://kazumee.vercel.app" \
+  FRONTEND_ORIGINS="https://kazumee.vercel.app" \
+  YOUTUBE_REDIRECT_URI="https://api.kazumee.app/api/platforms/youtube/callback"
+```
+
+`FRONTEND_ORIGINS` takes a comma-separated list (e.g. production + a preview URL).
 
 Optional tuning (plain env, no redeploy logic needed):
 `PLAN_FREE_MONTHLY_CLIPS` (default 20), `PLAN_CREATOR_MONTHLY_CLIPS` (300),
